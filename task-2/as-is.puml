@@ -1,0 +1,83 @@
+@startuml RetailCore - AS-IS Context Diagram (C4 Context Level)
+!includeurl <C4/C4_Context.puml>
+
+title RetailCore — AS-IS Context Diagram (C4 Context Level)
+
+' === Внешние участники ===
+Person(customer, "Клиент", "Пользуется интернет-магазином и мобильным приложением для оформления и отслеживания заказов")
+Person(operator, "Оператор\nподдержки", "Обрабатывает обращения, вручную корректирует статусы и маршруты заказов")
+Person(business, "Бизнес-пользователи\n(маркетинг, финансы, операции)", "Потребляют управленческие отчёты и аналитику")
+
+' === Внешние системы ===
+System_Ext(marketplaces, "Маркетплейсы", "Внешние площадки, передающие заказы и статусы через API и callbacks")
+System_Ext(payment_providers, "Платёжные\nпровайдеры", "Внешние эквайринг-системы для создания платёжных сессий")
+System_Ext(delivery_services, "Службы доставки", "Внешние логистические партнёры для резервирования и отслеживания")
+
+' === Основной контур RetailCore ===
+System_Boundary(retailcore, "RetailCore") {
+
+    System(internet_shop, "Интернет-магазин\nи мобильные каналы", "Веб-API и клиентские приложения для оформления заказов")
+    
+    System(admin_tools, "Admin / Support tools", "Внутренние инструменты для ручной проверки заказов и корректировки статусов")
+    
+    System(monolith, "Java-монолит\n(центральное ядро)", "Обработка заказов, расчёт стоимости, доставка, оплата")
+    
+    System(oracle_db, "Централизованная БД\n(Oracle)", "Операционные данные, бизнес-логика в PL/SQL, staging-таблицы, десятки ТБ")
+    
+    System(python, "Python analytics\njobs", "Аналитические выгрузки, отчёты, витрины")
+    
+    System(net, ".NET integration\nservice", "Партнёрские интеграции, обмен через staging tables")
+    
+    System(bi, "BI / Отчётность", "Внутренние системы управленческой отчётности")
+}
+
+' === Потоки данных: Клиенты → Система ===
+Rel(customer, internet_shop, "HTTPS/REST\nоформление заказа,\nпросмотр статуса")
+Rel(operator, admin_tools, "Ручная проверка и\nкорректировка статусов")
+Rel(business, bi, "Управленческие\nотчёты")
+
+' === Потоки: Каналы/Админ → Монолит/Oracle ===
+Rel(internet_shop, monolith, "HTTPS/REST\ncreate/update order")
+Rel(admin_tools, monolith, "Ручные запросы\nк базе")
+Rel(admin_tools, oracle_db, "Прямой SQL\nпросмотр данных")
+
+' === Потоки: Монолит ↔ Oracle ===
+Rel_D(monolith, oracle_db, "JDBC\nOLTP + PL/SQL")
+
+' === Потоки: Монолит → Внешние системы ===
+Rel_R(monolith, payment_providers, "Синхронный вызов\nсоздания платёжной сессии")
+Rel_R(monolith, delivery_services, "Синхронное / смешанное\nрезервирование доставки")
+
+' === Потоки: Маркетплейсы ↔ Монолит ===
+Rel(marketplaces, monolith, "Заказы, обновления,\nстатусы")
+
+' === Потоки: Вспомогательные сервисы ===
+Rel_U(oracle_db, python, "Прямые SQL-выборки,\nвитрины")
+Rel(oracle_db, net, "Staging tables\n(INT_ORDER_EXPORT)")
+Rel_R(net, delivery_services, "Партнёрские\nлогистические\nинтеграции")
+Rel(oracle_db, bi, "Отчётные SQL\nзапросы")
+
+' === Риски / проблемные зоны ===
+note right of monolith
+  **РИСК**
+  8 шагов в одном методе
+  Длинные транзакции,
+  синхронные внешние вызовы
+end note
+
+note right of oracle_db
+  **РИСК**
+  SPOF: OLTP + OLAP +
+  интеграции + бизнес-логика
+  на одном инстансе
+  Десятки ТБ данных
+end note
+
+note right of net
+  **РИСК**
+  Интеграция через shared DB
+  Tight coupling
+  Нет единого контракта
+end note
+
+@enduml

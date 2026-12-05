@@ -1,0 +1,73 @@
+@startuml RetailCore-TO-BE-Context
+!include <C4/C4_Context>
+
+title RetailCore - TO-BE Context Diagram (C4 Context Level, 6-9 months)
+
+' === Внешние участники ===
+Person(customer, "Клиент", "Пользуется интернет-магазином и мобильным приложением для оформления и отслеживания заказов")
+Person(operator, "Оператор\nподдержки", "Обрабатывает обращения через Admin Tools с единой карточкой заказа")
+Person(business, "Бизнес-пользователи\n(маркетинг, финансы, операции)", "Потребляют согласованные отчёты из единой read-модели")
+
+' === Внешние системы ===
+System_Ext(marketplaces, "Маркетплейсы", "Внешние площадки, передающие заказы и статусы через Gateway API")
+System_Ext(payment_providers, "Платёжные\nпровайдеры", "Внешние эквайринг-системы для создания платёжных сессий")
+System_Ext(delivery_services, "Службы доставки", "Внешние логистические партнёры для резервирования")
+
+' === Основной контур RetailCore ===
+System_Boundary(retailcore, "RetailCore") {
+
+    System(internet_shop, "Интернет-магазин\nи мобильные каналы", "Веб-API и клиентские приложения для оформления заказов")
+
+    System(admin_tools, "Admin / Support tools", "Инструменты поддержки с единой карточкой заказа\nи двойным статусом (customer + operator)")
+
+    System(monolith, "Java-монолит\n(stabilized)", "Обработка заказов, расчёт стоимости, доставка, оплата\nNEW: добавлен Event Publisher")
+
+    System(oracle_db, "Oracle\n(сохраняется)", "OLTP + Event Log (Wave 1)\nWave 3+: подготовка к отказу")
+
+    System(gateway, "Integration Gateway\n(NEW - Wave 1)", "Унифицированный слой интеграций\nEvent consumer + partner adapters + circuit breaker")
+
+    System(read_model, "Order Read Model\n(NEW - Wave 2)", "CQRS query side\nRead-optimized проекция для поддержки")
+
+    System(python, "Python analytics\njobs", "Аналитика из Event Log, не Oracle")
+
+    System(net, ".NET integration\nservice", "Интеграции через Gateway API, не staging")
+
+    System(bi, "BI / Отчётность", "Отчёты из аналитического конвейера")
+}
+
+' === Потоки данных: Клиенты -> Система ===
+Rel(customer, internet_shop, "HTTPS/REST\nоформление заказа,\nпросмотр статуса")
+Rel(operator, admin_tools, "Карточка заказа\nдвойной статус")
+Rel(business, bi, "Управленческие\nотчёты")
+
+' === Потоки: Каналы/Админ -> Монолит ===
+Rel(internet_shop, monolith, "HTTPS/REST\ncreate/update order")
+Rel(admin_tools, read_model, "API чтения\nединая карточка")
+
+' === Потоки: Монолит -> Oracle (OLTP + Event Log) ===
+Rel(monolith, oracle_db, "OLTP + События\nOrderCreated, OrderConfirmed...")
+
+' === Потоки: Oracle (Event Log) -> Downstream ===
+Rel(oracle_db, python, "События\n(не прямое SQL)")
+Rel(oracle_db, gateway, "Event Log -> чтение событий")
+
+' === Потоки: Gateway <-> Внешние системы ===
+BiRel(gateway, marketplaces, "REST / callback\n<->\nстатусы, обновления")
+Rel(gateway, delivery_services, "Резервирование\nдоставки")
+Rel(gateway, net, "Normalized API")
+
+' === Потоки: Монолит -> Внешние (сохранено) ===
+Rel(monolith, payment_providers, "Синхронный вызов\nплатёжная сессия")
+
+' === Потоки: Аналитика ===
+Rel(python, bi, "Аналитический\nконвейер")
+
+' === Легенда ===
+note right of monolith
+  Wave 1-2:
+  Ядро НЕ переписывается,
+  только добавлен
+  Event Publisher
+end note
+
+@enduml
