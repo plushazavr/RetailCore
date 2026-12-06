@@ -95,10 +95,10 @@
 | Где находится в AS-IS? | В монолите: createOrder метод без publish-событий |
 | Что именно плохо работает? | 8 шагов в одном методе (AR-1). Нет событий для downstream consumers. Аналитика и поддержка читают из Oracle напрямую. |
 | Что изменится в TO-BE? | OrderEventPublisher публикует OrderCreated, OrderConfirmed и др. События в EVENT_LOG table (append-only, same DB transaction). |
-| Что не меняется на этом этапе? | Бизнес-логика createOrder. Oracle остаётся OLTP. |
+| Что не меняется на этом этапе? | Бизнес-логика createOrder. Oracle остаётся OLTP. Payment session — синхронный вызов. |
 | Какие ограничения учитываются? | On-prem, ресурсы близки к пределу. Нельзя добавлять Kafka. Oracle уже есть. |
 | Как проверяем результат? | % заказов с complete event history ≥ 80% (метрика C-5) |
-| Что будет считаться неуспехом? | Event Log insert добавляет > 50ms в createOrder |
+| Что будет считаться неуспехом? | **Гипотеза H-2:** Event Log insert добавляет > 50ms в createOrder. **Требует верификации на Этапе 0.** |
 
 ### TP-1: Integration Gateway
 
@@ -123,10 +123,10 @@
 | Где находится в AS-IS? | Admin Tools → Oracle (прямой SQL). Поддержка видит данные напрямую из ORDERS/STATUS_LOG. |
 | Что именно плохо работает? | Нет единой карточки заказа (SO-1). Расхождение статусов (SO-2). |
 | Что изменится в TO-BE? | Read-optimized projection обновляется из событий. API для Admin Tools. Dual-layer status (customer + operator). |
-| Что не меняется на этом этапе? | Write path монолита. Oracle OLTP. |
+| Что не меняется на этом этапе? | Write path монолита. Oracle OLTP. Payment session — синхронный вызов. |
 | Какие ограничения учитываются? | Eventual consistency для read model допустима. Read-only — zero risk к write path. |
 | Как проверяем результат? | Снижение MTTR на 30% (метрика C-1) |
-| Что будет считаться неуспехом? | Read model staleness > 30 сек |
+| Что будет считаться неуспехом? | **Гипотеза H-1:** Read model staleness > 30 сек. **Требует верификации на Этапе 0.** |
 
 ### TP-2: Order State Service
 
@@ -168,10 +168,10 @@
 | Где находится в AS-IS? | Java-монолит, createOrder метод |
 | Что именно плохо работает сейчас? | Нет событий. 8 шагов в одном методе без publish |
 | Что изменится в TO-BE? | OrderEventPublisher, EVENT_LOG table (append-only) |
-| Что не меняется на этом этапе? | Бизнес-логика, Oracle OLTP |
+| Что не меняется на этом этапе? | Бизнес-логика, Oracle OLTP, Payment session (синхронный вызов) |
 | Какие ограничения учитываются? | On-prem, no Kafka, same DB transaction |
-| Как проверяем результат? | Event history coverage ≥ 80%, latency delta < 50ms |
-| Что будет считаться неуспехом? | Event Log insert > 50ms, data loss |
+| Как проверяем результат? | Event history coverage ≥ 80%, latency delta < TBD (H-2, гипотеза) |
+| Что будет считаться неуспехом? | **Гипотеза H-2:** Event Log insert > 50ms, data loss. **Требует верификации на Этапе 0.** |
 
 ### TP-1: Integration Gateway
 
@@ -196,8 +196,8 @@
 | Что изменится в TO-BE? | Read-optimized projection + API + dual-layer status |
 | Что не меняется на этом этапе? | Write path монолита |
 | Какие ограничения учитываются? | Eventual consistency, read-only |
-| Как проверяем результат? | MTTR снижение на 30%, staleness < 30s |
-| Что будет считаться неуспехом? | Staleness > 30s, inconsistent data |
+| Как проверяем результат? | MTTR снижение на 30%, staleness < TBD (H-1, гипотеза) |
+| Что будет считаться неуспехом? | **Гипотеза H-1:** Staleness > 30s, inconsistent data. **Требует верификации на Этапе 0.** |
 
 ### TP-2: Order State Service
 
@@ -253,12 +253,27 @@
 
 ## 9. Транзакционные границы
 
-| Бизнес-операция | AS-IS граница | TO-BE граница | Тип согласованности | Компенсация / обработка ошибок |
+> **Важно:** в Wave 1-2 мы переключаем ТОЛЬКО чтение карточки поддержки (TP-4: Order Read Model). Запись статусов и checkout остаются на старом пути (монолит + Oracle). Поэтому транзакционные границы ниже описывают AS-IS (как есть сейчас), а TO-BE — что добавлено, но НЕ меняет write-path.
+
+| Бизнес-операция | AS-IS граница | TO-BE (Wave 1-2) граница | Тип согласованности | Компенсация / обработка ошибок |
 |---|---|---|---|---|
-| CreateOrder | Одно DB tx: insert order + staging + delivery + payment (60+ сек) | tx: insert order + insert event_log (same tx). delivery/payment — async через events | Строгая для order; eventual для events | Gateway retry с CB; idempotent delivery |
-| Status transition | Распределённое: OrderProc, PaymentOrch, batch процедуры | Event-driven: status events → Read Model update | Eventual | Read Model staleness alert > 30s |
-| Partner delivery sync | Monolith → sync delivery reserve (blocking) | Monolith → event_log → Gateway → partner async | eventual | Gateway retry 5x, CB open → no-bid fallback |
-| Analytics refresh | Python Jobs → direct Oracle SQL (concurrent with OLTP) | Python Jobs → Event Log events (decoupled) | eventual | Event ordering preserved; backpressure |
+| CreateOrder (запись) | Одно DB tx: insert order + staging + sync delivery + sync payment (60+ сек). **НЕ МЕНЯЕМ в Wave 1-2.** | То же самое. ONLY добавлен insert event_log в same DB tx (через OrderEventPublisher). | Строгая для order; append-only для events | Gateway retry с CB; idempotent delivery. Payment session — синхронный вызов (см. ниже). |
+| CreateOrder (чтение/отображение) | Admin Tools → Oracle (прямой SQL). Оператор видит разрозненные данные. | Admin Tools → Read Model API (CQRS projection из событий). **Это единственное переключение Wave 1.** | Eventual (staleness < TBD, см. гипотезу H-1) | Read Model staleness alert. При staleness > порог — fallback на Oracle direct SQL. |
+| Status transition (запись) | Распределённое: OrderProc, PaymentOrch, batch-процедуры пишут статусы по-разному. **НЕ МЕНЯЕМ в Wave 1-2.** | То же самое. События статусов пишутся в Event Log, но write-path не меняется. | Eventual | TP-2 (Wave 2+): явная state-machine. |
+| Status transition (чтение) | Клиент, письмо, оператор — видят разные статусы. | Двойной статус: customer-facing (из событий) + operator-facing (Read Model). | Eventual (staleness < TBD, см. гипотезу H-1) | Read Model staleness alert > 30 сек (H-1). |
+| Payment session (синхронный вызов) | Monolith → sync payment create session (blocking). | **ОСТАЁТСЯ СИХРОННЫМ в Wave 1-2.** Payment Orchestration НЕ переписываем (зона ОПАСНО, раздел 10.3). | Строгая | Circuit breaker, timeout. |
+| Delivery reservation | Monolith → sync delivery reserve (blocking) в createOrder. | **ОСТАЁТСЯ СИХРОННЫМ в Wave 1-2** для основного checkout path. async fallback через Gateway — TP-1 (Wave 2+). | Строгая (sync) → eventual (async fallback) | Gateway retry 5x, CB open → no-bid fallback. |
+| Partner delivery sync | Monolith → INT_ORDER_EXPORT (.NET staging). | Event Log → Gateway → partner async. | eventual | Gateway retry 5x, CB open → no-bid fallback. |
+| Analytics refresh | Python Jobs → direct Oracle SQL (concurrent with OLTP). | Python Jobs → Event Log events (decoupled). | eventual | Event ordering preserved; backpressure. |
+
+### 9.1. Гипотезы порогов (требуют верификации на Этапе 0)
+
+| Гипотеза | Значение | Где применяется | Кто согласует | Статус |
+|---|---|---|---|---|
+| H-1 | Read Model staleness ≤ 30 секунд | Поддержка (operator UI) | Tech lead + Руководитель поддержки | **Гипотеза** — замерить baseline на Этапе 0 |
+| H-2 | Event Log insert overhead ≤ 50 мс на createOrder | Monolith Event Publisher | Tech lead | **Гипотеза** — нагрузочное тестирование на Этапе 0 |
+| H-3 | % зависших заказов ≤ 0.1% | Cutover post-validation | Команда заказов + Поддержка | **Гипотеза** — определить на Этапе 0 |
+| H-4 | Число ручных разборов ≤ X в день | Поддержка | Руководитель поддержки | **Гипотеза** — baseline на Этапе 0 |
 
 ---
 
@@ -275,10 +290,28 @@
 
 **Не входит в целевое состояние:**
 - Core checkout (createOrder — НЕ переписываем)
-- Payment Orchestration — остаётся в монолите
+- Payment Orchestration — остаётся в монолите (синхронный вызов)
 - Pricing & Promo Logic — остаётся в монолите
-- Delivery Routing — остаётся в монолите
+- Delivery Routing — остаётся в монолите (синхронный вызов в checkout)
 - Oracle migration — подготовка, не замена
+
+### 10.1.1. Явный переход для 1-го пилота (Wave 1)
+
+**Объект переключения:** только **чтение** карточки заказа для поддержки (TP-4: Order Read Model).
+
+| Что | Текущий путь (AS-IS) | Новый путь (TO-BE) | Что не меняется |
+|---|---|---|---|
+| **Запись статуса** | Монолит → Oracle (OrderProc, PaymentOrch, batch) | То же самое | Write-path монолита НЕ меняется |
+| **Checkout (createOrder)** | 8 sync шагов, sync payment + sync delivery | То же самое + Event Log insert | Payment session — синхронный вызов |
+| **Чтение карточки заказа (поддержка)** | Admin Tools → Oracle direct SQL | Admin Tools → Read Model API (CQRS) | **→ Это единственное переключение Wave 1** |
+| **Аналитика** | Python → Oracle direct SQL | Python → Event Log | Разгрузка OLTP от аналитики |
+
+**Как монолит подхватит изменения после отката:**
+- Read Model — read-only компонент. После отката Admin Tools возвращаются на direct SQL к Oracle (fallback прописан в разделе 9). Write-path монолита НЕ меняется ни на каком этапе Wave 1-2.
+- **Необработанные события:** Gateway читает события из Event Log с offset-based cursor. При остановке Gateway — читает с последнего offset при перезапуске. Нет потери событий: Event Log — append-only, события хранятся до явного удаления (архивация на Этапе 1).
+
+**Версия заказа для сверки:**
+- Shadow-сверка идёт на **одной версии заказа**: один OrderID в Oracle → сравниваем статус в old path (Oracle ORDERS/STATUS_LOG) vs new path (Read Model projection). Это исключает проблему «快照 быстро устаревает» — сверка идёт в реальном времени, не по snapshot.
 
 ### 10.2. Компоненты TO-BE
 
@@ -296,10 +329,11 @@
 | № | Решение | Почему выбрано | Какие ограничения учитывает | Какие риски создаёт |
 |---|---|---|---|---|
 | 1 | Event Log в Oracle (не Kafka) | Low risk: не нужен новый компонент. Zero infrastructure change. Upgrade path в Wave 3 | On-prem, ресурсы близки к пределу. Нельзя добавлять Kafka | Oracle-зависимость усиливается. Ограничения throughput |
-| 2 | OrderEventPublisher in-monolith (не standalone) | Publishing в same DB transaction: strong consistency. No new deploy target | Нельзя breaking change в core. Monolith — single deploy target | Publisher добавляет overhead к createOrder. Must be < 50ms |
-| 3 | CQRS Read Model (не direct SQL to Oracle) | Decouples support from operational DB. Eventual consistency acceptable for read | Oracle уже under load. Analytics + OLTP compete | Staleness: eventual consistency. Read Model может отставать на секундy |
+| 2 | OrderEventPublisher in-monolith (не standalone) | Publishing в same DB transaction: strong consistency. No new deploy target | Нельзя breaking change в core. Monolith — single deploy target | Publisher добавляет overhead к createOrder. **Гипотеза H-2** (≤ 50ms, требует верификации) |
+| 3 | CQRS Read Model (не direct SQL to Oracle) | Decouples support from operational DB. Eventual consistency acceptable for read | Oracle уже under load. Analytics + OLTP compete | Staleness: eventual consistency. **Гипотеза H-1** (≤ 30 сек, требует верификации). Fallback на direct SQL при превышении |
 | 4 | Integration Gateway (не enhanced .NET) | Unified pattern for all partners. Decouples monolith from external systems | Each partner integration adds branching | New component to operate. Migration period: dual-write |
 | 5 | Strangler Fig (не greenfield rewrite) | Incremental, reversible. Business value at each step | Cannot stop business. Each step must deliver value | Duplicated logic during migration. Shadow comparison needed |
+| 6 | **Wave 1: только чтение (Read-only pilot)** | Write-path НЕ переключается — zero risk к checkout. Read Model — consumer, не writer. | CON-01: нельзя останавливать бизнес. DT-8: «не трогать payment/order create» | Read Model eventual consistency — не подходит для write-сценариев |
 
 ---
 
@@ -328,11 +362,12 @@
 | Элемент | Что означает в кейсе | Почему важен для трансформации |
 |---|---|---|
 | Customer → Internet Shop | Стандартный checkout flow | Не меняем в Wave 1-2 |
-| Operator → Read Model API | Поддержка с единой карточкой заказа | Закрывает P-2 (расхождение статусов) |
-| Monolith → Event Log (OLTP + События) | Event Publisher добавляет события в same DB tx | Закрывает P-1, P-5. Foundation для all downstream |
-| Event Log → Gateway / Python | Event-driven decoupling | Закрывает P-3 (integrations) и P-4 (analytics) |
-| Gateway → Marketplaces / Delivery / .NET | Unified integration pattern | Decouples monolith from external systems |
+| Operator → Read Model API | Поддержка с единой карточкой заказа | **Wave 1: единственное переключение.** Write-path НЕ меняется. Закрывает P-2 (расхождение статусов) |
+| Monolith → Event Log (OLTP + События) | Event Publisher добавляет события в same DB tx | Закрывает P-1, P-5. Foundation для all downstream. Payment session — синхронно |
+| Event Log → Gateway / Python | Event-driven decoupling | Закрывает P-3 (integrations) и P-4 (analytics). Offset-based reading (GATEWAY_OFFSETS) |
+| Gateway → Marketplaces / Delivery / .NET | Unified integration pattern | Decouples monolith от внешних систем. async (Wave 2+) |
 | Python → BI Reports | Analytics from events, not Oracle | Разгружает OLTP (P-4) |
+| Monolith → Payment Providers | Синхронный вызов платёжной сессии | **НЕ МЕНЯЕМ в Wave 1-2** (зона ОПАСНО, раздел 10.3) |
 
 ---
 

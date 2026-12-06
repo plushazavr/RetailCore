@@ -3,6 +3,14 @@
 
 title RetailCore - TO-BE Context Diagram (C4 Context Level, 6-9 months)
 
+legend right
+  Wave 1-2: payment session остаётся синхронным,
+  delivery sync в checkout path.
+
+  Переключение Wave 1: ТОЛЬКО чтение карточки заказа
+  (Read Model API).
+end legend
+
 ' === Внешние участники ===
 Person(customer, "Клиент", "Пользуется интернет-магазином и мобильным приложением для оформления и отслеживания заказов")
 Person(operator, "Оператор\nподдержки", "Обрабатывает обращения через Admin Tools с единой карточкой заказа")
@@ -10,7 +18,7 @@ Person(business, "Бизнес-пользователи\n(маркетинг, ф
 
 ' === Внешние системы ===
 System_Ext(marketplaces, "Маркетплейсы", "Внешние площадки, передающие заказы и статусы через Gateway API")
-System_Ext(payment_providers, "Платёжные\nпровайдеры", "Внешние эквайринг-системы для создания платёжных сессий")
+System_Ext(payment_providers, "Платёжные\nпровайдеры", "Внешние эквайринг-системы для создания платёжных сессий (синхронный вызов)")
 System_Ext(delivery_services, "Службы доставки", "Внешние логистические партнёры для резервирования")
 
 ' === Основной контур RetailCore ===
@@ -18,15 +26,15 @@ System_Boundary(retailcore, "RetailCore") {
 
     System(internet_shop, "Интернет-магазин\nи мобильные каналы", "Веб-API и клиентские приложения для оформления заказов")
 
-    System(admin_tools, "Admin / Support tools", "Инструменты поддержки с единой карточкой заказа\nи двойным статусом (customer + operator)")
+    System(admin_tools, "Admin / Support tools", "Инструменты поддержки с единой карточкой заказа\nдвойной статус (customer + operator)\nWave 1: читает из Read Model API")
 
-    System(monolith, "Java-монолит\n(stabilized)", "Обработка заказов, расчёт стоимости, доставка, оплата\nNEW: добавлен Event Publisher")
+    System(monolith, "Java-монолит\n(stabilized)", "Обработка заказов, расчёт стоимости, доставка, оплата\nNEW: добавлен Event Publisher\nPayment session - синхронный вызов")
 
     System(oracle_db, "Oracle\n(сохраняется)", "OLTP + Event Log (Wave 1)\nWave 3+: подготовка к отказу")
 
-    System(gateway, "Integration Gateway\n(NEW - Wave 1)", "Унифицированный слой интеграций\nEvent consumer + partner adapters + circuit breaker")
+    System(gateway, "Integration Gateway\n(NEW - Wave 1)", "Унифицированный слой интеграций\nEvent consumer + partner adapters + circuit breaker\nOffset-based reading (GATEWAY_OFFSETS)")
 
-    System(read_model, "Order Read Model\n(NEW - Wave 2)", "CQRS query side\nRead-optimized проекция для поддержки")
+    System(read_model, "Order Read Model\n(NEW - Wave 1 read only)", "CQRS query side\nRead-optimized проекция для поддержки\nWave 1: ТОЛЬКО чтение карточки заказа")
 
     System(python, "Python analytics\njobs", "Аналитика из Event Log, не Oracle")
 
@@ -37,37 +45,47 @@ System_Boundary(retailcore, "RetailCore") {
 
 ' === Потоки данных: Клиенты -> Система ===
 Rel(customer, internet_shop, "HTTPS/REST\nоформление заказа,\nпросмотр статуса")
-Rel(operator, admin_tools, "Карточка заказа\nдвойной статус")
+Rel(operator, admin_tools, "Карточка заказа\nдвойной статус (из Read Model)")
 Rel(business, bi, "Управленческие\nотчёты")
 
 ' === Потоки: Каналы/Админ -> Монолит ===
-Rel(internet_shop, monolith, "HTTPS/REST\ncreate/update order")
-Rel(admin_tools, read_model, "API чтения\nединая карточка")
+Rel(internet_shop, monolith, "HTTPS/REST\ncreate/update order\n(sync payment + sync delivery)")
+Rel(admin_tools, read_model, "API чтения\nединая карточка\nWave 1: единственное переключение")
 
 ' === Потоки: Монолит -> Oracle (OLTP + Event Log) ===
-Rel(monolith, oracle_db, "OLTP + События\nOrderCreated, OrderConfirmed...")
+Rel(monolith, oracle_db, "OLTP + События\nOrderCreated, OrderConfirmed...\nSAME DB transaction")
 
 ' === Потоки: Oracle (Event Log) -> Downstream ===
 Rel(oracle_db, python, "События\n(не прямое SQL)")
-Rel(oracle_db, gateway, "Event Log -> чтение событий")
+Rel(oracle_db, gateway, "Event Log -> чтение событий\nOffset-based (GATEWAY_OFFSETS)")
 
 ' === Потоки: Gateway <-> Внешние системы ===
 BiRel(gateway, marketplaces, "REST / callback\n<->\nстатусы, обновления")
-Rel(gateway, delivery_services, "Резервирование\nдоставки")
+Rel(gateway, delivery_services, "Резервирование\nдоставки (async)")
 Rel(gateway, net, "Normalized API")
 
-' === Потоки: Монолит -> Внешние (сохранено) ===
-Rel(monolith, payment_providers, "Синхронный вызов\nплатёжная сессия")
+' === Потоки: Монолит -> Внешние (синхронные, Wave 1-2) ===
+Rel(monolith, payment_providers, "Синхронный вызов\nплатёжная сессия\n(НЕ МЕНЯЕМ Wave 1-2)")
 
 ' === Потоки: Аналитика ===
 Rel(python, bi, "Аналитический\nконвейер")
 
-' === Легенда ===
+' === Нотации ===
 note right of monolith
   Wave 1-2:
   Ядро НЕ переписывается,
   только добавлен
   Event Publisher
+  Payment session - синхронно
+end note
+
+note right of read_model
+  Wave 1: ТОЛЬКО чтение.
+  Write-path (запись статусов)
+  остаётся в монолите.
+
+  Fallback: при staleness > H-1
+  Admin Tools -> Oracle direct SQL
 end note
 
 @enduml
